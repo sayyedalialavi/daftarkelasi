@@ -70,11 +70,92 @@ async function key(p,salt){const k=await crypto.subtle.importKey('raw',new TextE
 async function pack(){const t=JSON.stringify(S);if(!pass)return t;const salt=crypto.getRandomValues(new Uint8Array(16)),iv=crypto.getRandomValues(new Uint8Array(12));const c=await crypto.subtle.encrypt({name:'AES-GCM',iv},await key(pass,salt),new TextEncoder().encode(t));return JSON.stringify({salt:b64(salt),iv:b64(iv),enc:b64(c)})}
 async function unpack(t,p){const o=JSON.parse(t);if(!o.enc)return o;const c=await crypto.subtle.decrypt({name:'AES-GCM',iv:un(o.iv)},await key(p,un(o.salt)),un(o.enc));return JSON.parse(new TextDecoder().decode(c))}
 let saveFail=false,hLast=null,hWait=false,undoS=[],redoS=[];
-function persist(){chain=chain.then(async()=>{localStorage.setItem(KEY,await pack());saveFail=false}).catch(()=>{saveFail=true;note('ذخیره نشد! فوراً فایل پشتیبان بگیرید.')})}
+function persist(){chain=chain.then(async()=>{localStorage.setItem(KEY,await pack());saveFail=false;syncSoon()}).catch(()=>{saveFail=true;note('ذخیره نشد! فوراً فایل پشتیبان بگیرید.')})}
 /* همهٔ تغییرهای یک عمل، یک گام بازگشت حساب می‌شود */
 function record(){hWait=false;const t=JSON.stringify(S);if(t===hLast)return;undoS.push(hLast);redoS=[];hLast=t;
  let n=undoS.reduce((a,x)=>a+x.length,0);while(undoS.length>1&&(undoS.length>100||n>3e7))n-=undoS.shift().length}
 function save(){if(hLast!=null&&!hWait){hWait=true;queueMicrotask(record)}persist()}
+
+/* ===== همگام‌سازی بین دستگاه‌ها: Gist خصوصی GitHub + رمزنگاری سرتاسری (AES-GCM با رمز همگام‌سازی) ===== */
+const SYK='daftar_sync_v1',SYF='daftar.json',DEV=['ui','auto','autoFile'];
+let SY=(()=>{try{return JSON.parse(localStorage.getItem(SYK))||{}}catch(e){return{}}})(),syBusy=false,syTimer=null,syBlock=false;
+const sySave=()=>{try{localStorage.setItem(SYK,JSON.stringify(SY))}catch(e){}};
+const syOk=()=>!!(SY.tok&&SY.pw&&(SY.gid||SY.cid)),syBot=()=>SY.k==='tg'||SY.k==='bale',syName=()=>SY.k==='tg'?'تلگرام':SY.k==='bale'?'بله':'GitHub';
+const syH=t=>{let a=0xdeadbeef,b=0x41c6ce57;for(let i=0;i<t.length;i++){const c=t.charCodeAt(i);a=Math.imul(a^c,2654435761);b=Math.imul(b^c,1597334677)}a=Math.imul(a^(a>>>16),2246822507)^Math.imul(b^(b>>>13),3266489909);b=Math.imul(b^(b>>>16),2246822507)^Math.imul(a^(a>>>13),3266489909);return(4294967296*(2097151&b)+(a>>>0)).toString(36)};
+const syView=()=>{const o={...S,cfg:{...S.cfg}};DEV.forEach(k=>delete o.cfg[k]);return JSON.stringify(o)};
+async function gh(path,opt={}){const r=await fetch('https://api.github.com'+path,{cache:'no-store',...opt,headers:{Accept:'application/vnd.github+json',Authorization:'Bearer '+SY.tok,...(opt.body?{'Content-Type':'application/json'}:{})}});
+ if(!r.ok){const j=await r.json().catch(()=>({}));throw new Error(r.status===401?'توکن نادرست یا منقضی است':r.status===404?'فضای ابری پیدا نشد':(j.message||'خطای '+r.status))}return r.json()}
+async function syEnc(t){const salt=crypto.getRandomValues(new Uint8Array(16)),iv=crypto.getRandomValues(new Uint8Array(12));const c=await crypto.subtle.encrypt({name:'AES-GCM',iv},await key(SY.pw,salt),new TextEncoder().encode(t));return JSON.stringify({v:1,salt:b64(salt),iv:b64(iv),enc:b64(c)})}
+function okData(d){try{if(!d||!d.rec||!d.classes.every(c=>/^\w+$/.test(c.id)&&c.students.every(x=>/^\w+$/.test(x.id))))return false;
+ if(!d.classes.every(c=>c.year==null||YRE.test(c.year)))return false;if(!(d.fonts||[]).every(f=>/^\w+$/.test(f.id)))return false;
+ if(!Object.values(d.sess||{}).flat().every(x=>/^\w*$/.test(x.id))||!Object.values(d.items||{}).flat().every(x=>/^\w+$/.test(x.id)))return false;
+ for(const r of Object.values(d.rec)){if(r.s!=null)r.s=Number(r.s);for(const q of Object.values(r.v||{})){if(q.s!=null)q.s=Number(q.s);if(q.e!=null)q.e=Number(q.e)}}
+ Object.values(d.items||{}).flat().forEach(m=>{m.c=Number(m.c)||0;m.max=Number(m.max)||dflt(m.t).max});return true}catch(e){return false}}
+function syPut(d){const keep={};DEV.forEach(k=>{if(S.cfg&&k in S.cfg)keep[k]=S.cfg[k]});S=d;S.cfg={...(S.cfg||{}),...keep};cid='';dsub='';per='';fix();save()}
+
+/* ---- انبار مشترک از طریق ربات (تلگرام/بله): فایل رمزشده در چت ربات «پین» می‌شود و دستگاه‌ها از getChat/getFile می‌خوانند ---- */
+const BB=k=>k==='bale'?'https://tapi.bale.ai':'https://api.telegram.org';
+async function bapi(m,form){const u=BB(SY.k)+'/bot'+SY.tok+'/'+m;let r;try{r=await fetch(u,form?{method:'POST',body:form}:{cache:'no-store'})}catch(e){throw new Error('اتصال برقرار نشد یا مرورگر اجازهٔ خواندن پاسخ '+syName()+' را نداد')}
+ const j=await r.json().catch(()=>null);if(!j||!j.ok)throw new Error((j&&j.description)||('HTTP '+r.status));return j.result}
+async function botRead(){const c=await bapi('getChat?chat_id='+encodeURIComponent(SY.cid)),p=c&&c.pinned_message;if(!p||!p.document)return{txt:'',rv:'0'};
+ const f=await bapi('getFile?file_id='+encodeURIComponent(p.document.file_id)),r=await fetch(BB(SY.k)+'/file/bot'+SY.tok+'/'+f.file_path,{cache:'no-store'});if(!r.ok)throw new Error('دریافت فایل از '+syName()+' ممکن نشد');return{txt:await r.text(),rv:String(p.message_id)}}
+async function botWrite(content,old){const f=new FormData();f.append('chat_id',SY.cid);f.append('caption','همگام‌سازی دفتر کلاسی (رمزشده) - این پیام را پاک یا از پین خارج نکنید');f.append('disable_notification','true');f.append('document',new Blob([content],{type:'application/json'}),'daftar-sync.json');
+ const m=await bapi('sendDocument',f);await bapi('pinChatMessage',new URLSearchParams({chat_id:SY.cid,message_id:m.message_id,disable_notification:'true'}));
+ if(old&&old!=='0'&&String(old)!==String(m.message_id))bapi('deleteMessage',new URLSearchParams({chat_id:SY.cid,message_id:old})).catch(()=>{});return String(m.message_id)}
+async function syRead(){if(syBot())return botRead();const j=await gh('/gists/'+SY.gid),f=j.files&&j.files[SYF];let txt=f?f.content:'';if(f&&f.truncated)txt=await(await fetch(f.raw_url,{cache:'no-store'})).text();return{txt,rv:j.history&&j.history[0]&&j.history[0].version}}
+async function syPush(v,lv,old){const c=await syEnc(v);if(syBot())SY.v=await botWrite(c,old);else{const j=await gh('/gists/'+SY.gid,{method:'PATCH',body:JSON.stringify({files:{[SYF]:{content:c}}})});SY.v=j.history[0].version}SY.h=lv}
+async function syncNow(manual){
+ if(!syOk()||(SY.off&&!manual)||syBusy)return;
+ if(!navigator.onLine){if(manual)toast('اینترنت وصل نیست');return}
+ if(!manual){const a=document.activeElement;if(syBlock||document.querySelector('dialog[open]')||(a&&/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)))return}
+ syBusy=true;
+ try{
+  const{txt,rv}=await syRead();
+  const v=syView(),lv=syH(v),lc=lv!==SY.h,rc=rv!==SY.v,empty=!S.classes.length;let act;
+  if(!txt&&!empty)act='push';else if(!rc&&!lc)act='none';else if(rc&&(!lc||empty))act='pull';else if(!rc&&lc)act='push';
+  else{if(!manual){syBlock=true;toast('اطلاعات دو دستگاه فرق دارد؛ از تنظیمات ← همگام‌سازی تصمیم بگیرید');return}
+   const a=await ask('اطلاعات این دستگاه با اطلاعات ابری فرق دارد. کدام نگه داشته شود؟',[{label:'انتخاب',value:'pull',opts:[['pull','دریافت از ابر (اطلاعات این دستگاه جایگزین می‌شود)'],['push','ارسال این دستگاه به ابر (اطلاعات ابر جایگزین می‌شود)']]}]);if(!a)return;act=a[0]}
+  syBlock=false;
+  if(act==='pull'){if(!txt)throw new Error('فضای ابری خالی است');
+   const d=await unpack(txt,SY.pw).catch(()=>{throw new Error('رمز همگام‌سازی نادرست است')});if(!okData(d))throw new Error('داده‌ی ابری معتبر نیست');
+   if(syH(syView())!==lv)return;
+   try{localStorage.setItem(SYK+'_prev',await pack())}catch(e){}
+   syPut(d);SY.v=rv;SY.h=syH(syView());toast('اطلاعات جدید دریافت شد');
+  }else if(act==='push'){await syPush(v,lv,rv);toast('اطلاعات به ابر ارسال شد')}
+  SY.t=Date.now();SY.e='';sySave();if(act==='pull'||tab==='set')render();
+ }catch(e){SY.e=String(e&&e.message||e);sySave();if(manual)toast('همگام‌سازی نشد: '+SY.e)}
+ finally{syBusy=false}}
+function syncSoon(){if(!syOk()||SY.off)return;clearTimeout(syTimer);syTimer=setTimeout(()=>syncNow(false),12000)}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)syncNow(false)});addEventListener('online',()=>syncNow(false));setInterval(()=>{if(!document.hidden)syncNow(false)},120000);
+async function syStart(){const v=await ask('توکن GitHub (دسترسی gist) و یک رمز دلخواه برای رمزنگاری اطلاعات (روی همهٔ دستگاه‌ها یکسان)',[{label:'توکن GitHub',type:'password',value:''},{label:'رمز همگام‌سازی (حداقل ۶ نویسه)',type:'password',value:''}]);if(!v)return;
+ const tok=v[0].trim(),pw=v[1];if(!tok||pw.length<6)return note('توکن را وارد کنید و رمز حداقل ۶ نویسه باشد.');
+ if(!window.crypto?.subtle)return note('این مرورگر رمزنگاری را پشتیبانی نمی‌کند.');
+ toast('در حال ساخت فضای ابری...');const old=SY;try{SY={tok,pw};const w=syView(),j=await gh('/gists',{method:'POST',body:JSON.stringify({description:'daftar-kelasi sync (encrypted)',public:false,files:{[SYF]:{content:await syEnc(w)}}})});
+  SY.gid=j.id;SY.v=j.history[0].version;SY.h=syH(w);SY.t=Date.now();SY.e='';sySave();render();await note('فضای ابری ساخته شد. در دستگاه دیگر از «اتصال با کد» استفاده کنید؛ ابتدا «کپی کد اتصال» را بزنید و کد را برای خودتان بفرستید.')}
+ catch(e){SY=old;note('ساخت انجام نشد: '+(e&&e.message||e))}}
+const syCode=()=>btoa(unescape(encodeURIComponent(JSON.stringify({k:SY.k||'gh',t:SY.tok,g:SY.gid,c:SY.cid,p:SY.pw}))));
+async function syStartBot(k){const tok=k==='tg'?S.cfg.tt:S.cfg.bt,cid=k==='tg'?S.cfg.tc:S.cfg.bc,nm=k==='tg'?'تلگرام':'بله';
+ if(!svcOk(k==='tg'?'tg':'bale'))return note('ابتدا توکن و شناسهٔ چت '+nm+' را در بخش «ارسال پشتیبان» همین صفحه وارد کنید و «ارسال آزمایشی» را بزنید.');
+ if(!window.crypto?.subtle)return note('این مرورگر رمزنگاری را پشتیبانی نمی‌کند.');
+ const v=await ask('یک رمز دلخواه برای رمزنگاری اطلاعات (روی همهٔ دستگاه‌ها یکسان)',[{label:'رمز همگام‌سازی (حداقل ۶ نویسه)',type:'password',value:''}]);if(!v)return;if(v[0].length<6)return note('رمز حداقل ۶ نویسه باشد.');
+ toast('در حال آزمایش اتصال...');const old=SY;
+ try{SY={k,tok:String(tok).trim(),cid:String(cid).trim(),pw:v[0]};const w=syView(),c=await syEnc(w);SY.v=await botWrite(c);const r=await botRead();
+  if(r.txt!==c||r.rv!==SY.v)throw new Error('نوشتن موفق بود ولی خواندن همان فایل از ربات ممکن نشد');
+  SY.h=syH(w);SY.t=Date.now();SY.e='';sySave();render();await note('همگام‌سازی از طریق '+nm+' آماده شد. در دستگاه دیگر «کپی کد اتصال» و بعد «اتصال با کد» را بزنید.')}
+ catch(e){SY=old;note('راه‌اندازی با '+nm+' انجام نشد: '+(e&&e.message||e))}}
+async function syCopy(){try{await navigator.clipboard.writeText(syCode());toast('کد اتصال کپی شد؛ آن را محرمانه نگه دارید')}catch(e){await ask('کد اتصال (محرمانه؛ کپی کنید)',[{label:'کد',value:syCode()}],false)}}
+async function syJoin(){const v=await ask('کد اتصالی که در دستگاه اول گرفتید را بچسبانید',[{label:'کد اتصال',value:''}]);if(!v)return;
+ try{const o=JSON.parse(decodeURIComponent(escape(atob(v[0].trim()))));if(!o.t||!o.p||(!o.g&&!o.c))throw 0;if(o.k==='tg'||o.k==='bale'){if(!o.c)throw 0;SY={k:o.k,tok:o.t,cid:o.c,pw:o.p}}else SY={tok:o.t,gid:o.g,pw:o.p};sySave()}catch(e){return note('کد اتصال نادرست است.')}
+ await syncNow(true);render()}
+async function syOff(){if(!await ask('اتصال همگام‌سازی این دستگاه قطع شود؟ اطلاعات همین‌جا می‌ماند و فضای ابری پاک نمی‌شود.'))return;SY={};sySave();render()}
+async function syUndo(){const t=localStorage.getItem(SYK+'_prev');if(!t)return;if(!await ask('اطلاعات این دستگاه به قبل از آخرین دریافت برگردد؟ (بعد از آن، همین نسخه به ابر ارسال می‌شود)'))return;
+ try{const d=await unpack(t,pass);if(!okData(d))throw 0;S=d;fix();save();render();toast('بازگردانی شد')}catch(e){note('بازگردانی انجام نشد.')}}
+function syncCard(){const on=syOk(),t=SY.t?new Intl.DateTimeFormat('fa-IR',{dateStyle:'short',timeStyle:'short'}).format(SY.t):'—';
+ return `<div class="card"><h3>همگام‌سازی بین دستگاه‌ها (ویندوز و گوشی)</h3>${on?`<p>انبار: ${syName()} · وضعیت: ${SY.off?'متوقف':'فعال'} · آخرین همگام‌سازی: ${t}${SY.e?`<br><b style="color:#b91c1c">خطا: ${esc(SY.e)}</b>`:''}</p>
+<div class="row"><button class="pri" onclick="syncNow(true)">همگام‌سازی همین حالا</button><button onclick="syCopy()">کپی کد اتصال</button><label><input type="checkbox" ${SY.off?'':'checked'} onchange="SY.off=!this.checked;sySave();render()"> همگام‌سازی خودکار</label><button onclick="syOff()">قطع اتصال</button>${localStorage.getItem(SYK+'_prev')?'<button onclick="syUndo()">بازگرداندن نسخهٔ قبل از آخرین دریافت</button>':''}</div>`
+ :`<div class="row"><button class="pri" onclick="syStartBot('tg')">دستگاه اول: همگام‌سازی با ربات تلگرام</button><button class="pri" onclick="syStartBot('bale')">دستگاه اول: همگام‌سازی با ربات بله</button><button onclick="syStart()">دستگاه اول: با GitHub</button><button onclick="syJoin()">دستگاه دوم: اتصال با کد</button></div>`}
+<details><summary>راهنما</summary><ol style="font-size:13px;line-height:1.9;color:var(--mut);padding-inline-start:20px"><li>روش ربات (تلگرام/بله): ابتدا ربات را در بخش «ارسال پشتیبان» همین صفحه تنظیم و آزمایش کنید؛ همان ربات و چت برای همگام‌سازی هم استفاده می‌شود (فایل رمزشده‌ای در چت ربات پین می‌شود و ربات باید اجازهٔ پین کردن و خواندن داشته باشد). اگر برنامه خطا داد، یعنی آن پیام‌رسان این قابلیت را برای ربات ندارد و روش GitHub را بزنید.</li><li>روش GitHub: در <span dir="ltr">github.com</span> وارد شوید: Settings ← Developer settings ← Personal access tokens ← <b>Tokens (classic)</b> ← Generate new token (classic). فقط تیک <span dir="ltr">gist</span> را بزنید و توکن را کپی کنید.</li><li>در این دستگاه «ساخت فضای ابری» را بزنید و توکن و یک رمز دلخواه بدهید.</li><li>«کپی کد اتصال» را بزنید، کد را برای خودتان بفرستید و در دستگاه دیگر «اتصال با کد» را بزنید.</li></ol><p style="font-size:13px;color:var(--mut)">اطلاعات قبل از ارسال با رمز همگام‌سازی رمزنگاری می‌شود و فقط یک فایل رمزشده در یک Gist خصوصی ذخیره می‌شود. اگر هر دو دستگاه جدا از هم تغییر کنند، از شما می‌پرسد کدام نگه داشته شود (تغییرات دو دستگاه با هم ادغام نمی‌شوند). حالت نمایش، ذخیرهٔ خودکار و فایل پشتیبان هر دستگاه همگام نمی‌شود. کد اتصال شامل توکن و رمز است؛ آن را محرمانه نگه دارید.</p></details></div>`}
+
 function toast(m){$('ts')?.remove();const d=document.createElement('div');d.id='ts';d.className='np';d.setAttribute('role','status');d.textContent=m;document.body.append(d);setTimeout(()=>d.remove(),1800)}
 function travel(from,to,msg){if(!from.length)return toast('موردی برای '+msg+' نیست');to.push(hLast);hLast=from.pop();S=JSON.parse(hLast);persist();render();toast(msg+' انجام شد')}
 /* e.code تا با صفحه‌کلید فارسی هم کار کند */
@@ -579,6 +660,7 @@ async function gsSend(why){const name='daftar-backup-'+iso(new Date())+'.json';
 async function gsTest(){if(!gsOk())return toast('آدرس برنامهٔ وب را درست وارد کنید');try{await gsSend('test');toast('ارسال شد؛ چند لحظه بعد صندوق ایمیل را ببینید')}catch(e){toast('ارسال نشد؛ اینترنت یا آدرس را بررسی کنید')}}
 async function exitApp(){persist();await chain;
  if(saveFail&&!await ask('ذخیرهٔ اطلاعات با مشکل روبه‌رو شد. باز هم خارج شوم؟'))return;
+ if(syOk()&&!SY.off){toast('در حال همگام‌سازی...');await syncNow(false)}
  let sent='';
  const ks=Object.keys(SVC).filter(svcOk);
  if(ks.length||gsOk()){toast('در حال ارسال پشتیبان...');let o;try{if(ks.length)o=await msgAll('exit');else{await gsSend('exit');o=[['gs','ok']]}}catch(e){o=[['gs','fail']]}
@@ -601,7 +683,7 @@ function autoCard(){const a=+S.cfg.auto||0;return `<div class="card"><h3>ذخی�
 <div class="row"><label>ایمیل (جیمیل) برای پشتیبان <input type="email" dir="ltr" inputmode="email" placeholder="name@gmail.com" style="width:220px" value="${esc(S.cfg.mail||'')}" onchange="S.cfg.mail=this.value.trim();save();render()"></label><button ${okMail()?'':'disabled'} onclick="mailBackup()">ارسال پشتیبان به ایمیل (همین حالا)</button></div><label><input type="checkbox" ${S.cfg.autoMail?'checked':''} onchange="S.cfg.autoMail=this.checked;save();render()"> در هر نوبت ذخیرهٔ خودکار، پشتیبان به ایمیل ارسال شود (بدون برنامهٔ وب پایین: فقط دکمهٔ ارسال نشان داده می‌شود)</label>
 <details class="card" style="margin-top:8px" ${gsOpen?'open':''} ontoggle="gsOpen=this.open"><summary><b>ارسال کاملاً خودکار ایمیل (Google Apps Script)</b> ${gsOk()?'✅':''}</summary><ol style="font-size:13px;line-height:1.9;color:var(--mut);padding-inline-start:20px"><li>در <span dir="ltr">script.google.com</span> با همان حساب جیمیل وارد شوید و «پروژهٔ جدید» بسازید.</li><li>کد زیر را کپی و جای کد پیش‌فرض بچسبانید؛ عبارت «یک-رمز-دلخواه» را به یک رمز دلخواه تغییر دهید.</li><li>از «Deploy ← New deployment» نوع «Web app» را انتخاب کنید: Execute as = Me و Who has access = Anyone. مجوزهای خواسته‌شده را تأیید کنید.</li><li>آدرس «Web app URL» را پایین و همان رمز را در خانهٔ رمز وارد کنید و «ارسال آزمایشی» را بزنید.</li></ol><div class="row"><button onclick="navigator.clipboard.writeText(GS_CODE).then(()=>toast('کد کپی شد'),()=>toast('کپی نشد؛ دستی کپی کنید'))">کپی کد</button></div><pre dir="ltr" style="font-size:11px;overflow:auto;max-height:180px;background:rgba(0,0,0,.06);padding:8px;border-radius:8px;text-align:left">${esc(GS_CODE)}</pre><div class="row"><label>آدرس برنامهٔ وب <input dir="ltr" placeholder="https://script.google.com/macros/s/.../exec" style="width:100%;min-width:220px" value="${esc(S.cfg.gs||'')}" onchange="S.cfg.gs=this.value.trim();save();render()"></label></div><div class="row"><label>رمز <input dir="ltr" style="width:180px" value="${esc(S.cfg.gk||'')}" onchange="S.cfg.gk=this.value;save();render()"></label><button ${gsOk()?'':'disabled'} onclick="gsTest()">ارسال آزمایشی</button></div><p style="margin:6px 0;font-size:13px;color:var(--mut)">پس از تنظیم، با دکمهٔ «خروج» در منوی پایین و در هر نوبت ذخیرهٔ خودکار، فایل پشتیبان به ایمیل بالا (یا اگر خالی بود، به همان حساب جیمیل) ارسال می‌شود. مرورگر پاسخ گوگل را نشان نمی‌دهد، پس موفقیت ارسال را با «ارسال آزمایشی» و دیدن صندوق ایمیل بررسی کنید. رمز و آدرس داخل فایل پشتیبان هم ذخیره می‌شوند؛ فایل پشتیبان را با کسی به اشتراک نگذارید.</p></details><p style="margin:6px 0;font-size:13px;color:var(--mut)">مرورگر به‌تنهایی و بدون اجازهٔ شما نمی‌تواند ایمیل بفرستد یا فایل پیوست کند. با زدن دکمه، در گوشی پنجرهٔ اشتراک‌گذاری باز می‌شود (جیمیل را انتخاب کنید و فایل خودکار پیوست می‌شود)؛ در رایانه فایل دانلود و صفحهٔ نوشتن ایمیل جیمیل با همین آدرس باز می‌شود تا فایل را پیوست کنید. آدرس گیرنده در حالت اشتراک‌گذاری گوشی باید در جیمیل وارد شود. ارسال خودکار کامل بدون زدن دکمه فقط با سرویس یا سرور جداگانه ممکن است.</p></div>`}
 function manage(c){const n=(k,t)=>`<label>${t} <input type="number" step="0.25" min="0" style="width:85px" value="${+S.cfg[k]}" onchange="S.cfg.${k}=Math.max(0,+this.value||0);save()"></label>`;
- return `${uiCard()}${themeCard()}${autoCard()}${planCard()}<div class="card"><h3>سال تحصیلی ${pd(yr)}</h3><div class="row"><button onclick="addYear()">＋ افزودن سال ${pd(nextYear(yearsList().slice(-1)[0]))}</button><button onclick="promoteAll()">انتقال دانش‌آموزان همهٔ کلاس‌ها به سال بعد</button></div></div>
+ return `${uiCard()}${themeCard()}${syncCard()}${autoCard()}${planCard()}<div class="card"><h3>سال تحصیلی ${pd(yr)}</h3><div class="row"><button onclick="addYear()">＋ افزودن سال ${pd(nextYear(yearsList().slice(-1)[0]))}</button><button onclick="promoteAll()">انتقال دانش‌آموزان همهٔ کلاس‌ها به سال بعد</button></div></div>
  <div class="card row"><input id="nc" placeholder="نام کلاس جدید"><select id="ng" aria-label="پایه تحصیلی"><option value="">بدون پایه</option>${GR.map(g=>`<option value="${g}">پایه ${g}</option>`).join('')}</select><button class="pri" onclick="addClass()">افزودن کلاس</button></div>
  ${classesY().length?`<div class="card"><h3>کلاس‌های سال ${pd(yr)}</h3>${classesY().map(k=>`<div class="row"><span style="flex:1">${esc(k.name)}${k.grade?' · پایه '+esc(k.grade):''} · ${num(k.students.length)} نفر</span><button onclick="editClass('${k.id}')">ویرایش</button><button onclick="promote('${k.id}')">افزودن به سال بعد</button><button class="danger" onclick="delClass('${k.id}')">حذف</button></div>`).join('')}</div>`:''}
  ${c?`<div class="card"><h3>دانش‌آموزان ${esc(c.name)}</h3><div class="row"><input id="fn" placeholder="نام"><input id="ln" placeholder="نام خانوادگی"><button class="pri" onclick="addOne()">افزودن</button></div>
@@ -743,7 +825,7 @@ function pickSlot(i){const x=sessions().find(y=>slotOf(y)==='z'+i);if(x){dsub=x.
 document.addEventListener('visibilitychange',()=>{if(document.hidden||!$('app').querySelector('.nav')||document.querySelector('dialog'))return;const s=slot(),k=s?iso(new Date())+'-'+s.i:'';if(s&&k!==lastSlot&&classesY().some(c=>c.id===s.id)){lastSlot=k;cid=s.id;date=iso(new Date());pickSlot(s.i);rep.who='';render()}});
 function auto(){fix();const s=slot();if(s&&classesY().some(c=>c.id===s.id)){cid=s.id;pickSlot(s.i);lastSlot=iso(new Date())+'-'+s.i;return}if(Object.keys(plan().c).length)return;const now=new Date(),day=new Intl.DateTimeFormat('fa-IR',{weekday:'long'}).format(now).replace(/[\s\u200c]/g,''),m=now.getHours()*60+now.getMinutes();
  const f=classesY().find(c=>latin(c.times).split('\n').some(l=>{const x=l.replace(/[\s\u200c]/g,'').match(/^(\D+)(\d{1,2}):(\d\d)/);return x&&x[1]===day&&m>=x[2]*60+ +x[3]-10&&m<x[2]*60+ +x[3]+90}));if(f)cid=f.id}
-async function start(){const t=localStorage.getItem(KEY);if(t){let p='';for(;;){try{if(JSON.parse(t).enc){p=(await ask('رمز ورود',[{label:'رمز',type:'password',value:''}]))?.[0];if(p==null){$('app').innerHTML='<button onclick="start()">ورود</button>';return}}S=await unpack(t,p);pass=p;break}catch(e){if(!p){$('app').textContent='خواندن اطلاعات ممکن نشد.';return}await note('رمز نادرست است.')}}}auto();render();hLast=JSON.stringify(S)}
+async function start(){const t=localStorage.getItem(KEY);if(t){let p='';for(;;){try{if(JSON.parse(t).enc){p=(await ask('رمز ورود',[{label:'رمز',type:'password',value:''}]))?.[0];if(p==null){$('app').innerHTML='<button onclick="start()">ورود</button>';return}}S=await unpack(t,p);pass=p;break}catch(e){if(!p){$('app').textContent='خواندن اطلاعات ممکن نشد.';return}await note('رمز نادرست است.')}}}auto();render();hLast=JSON.stringify(S);setTimeout(()=>syncNow(false),1500)}
 const fields=()=>[...document.querySelectorAll('#app input:not([type=checkbox]):not([type=file]),#app select,#app textarea')].filter(e=>e.offsetParent);
 document.addEventListener('keydown',e=>{const t=e.target;if(e.key!=='Enter'||e.isComposing||t.tagName==='TEXTAREA')return;
  const card=t.closest('.stu');
